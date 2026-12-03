@@ -24,15 +24,29 @@
 ## クイックスタート
 
 ```sh
-git clone https://github.com/p-t-a-p-1/nexus-book-materials.git "$HOME/nexus-book"
+# 取得して、教材の demo フォルダを作業場所へコピーする
+git clone https://github.com/p-t-a-p-1/nexus-book-materials.git "$HOME/nexus-book-materials"
+mkdir -p "$HOME/nexus-book/work"
+cp -R "$HOME/nexus-book-materials/demo" "$HOME/nexus-book/"
 cd "$HOME/nexus-book"
-mkdir -p work
-cp -R demo/ec-migration work/ec-migration   # 例。2-1 は demo/equipment/starter、2-2 開始版は demo/ec-handson/starter
-cd work/ec-migration
+
+# 2-1 備品貸出（ScalarDB Clusterのトライアルキーが必要）
+cp -R demo/equipment/starter work/equipment
+cd work/equipment
 ./lab.sh setup     # .env を作り、環境を確認する
-./lab.sh start     # 起動する（ec-handson / ec-migration は ./lab.sh stage 0 から）
+./lab.sh start     # 起動する
 ./lab.sh check     # 動作を確認する
+
+# 2-2 架空EC（キーは不要）
+cd "$HOME/nexus-book"
+cp -R demo/ec-handson/starter work/ec
+cd work/ec
+./lab.sh setup
+./lab.sh stage 0   # 移行前の旧アプリを起動する
+./lab.sh check
 ```
+
+作業は、取得したリポジトリの外（`$HOME/nexus-book`）で行います。作業フォルダがGitリポジトリの中にあると、差分を当てる`git apply`がファイルを変更せずに終わるためです。
 
 `./lab.sh help` でコマンド一覧を見られます。作業コピーの中で操作し、元のフォルダは書き換えません。
 
