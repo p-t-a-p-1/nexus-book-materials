@@ -1,0 +1,62 @@
+name: nexus-book-ec
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME:-nexus-book-ec}-app:local
+  build: .
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+    interval: 1s
+    timeout: 3s
+    retries: 20
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local-admin
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sh:/docker-entrypoint-initdb.d/01-databases.sh:ro
+  gateway:
+    <<: *app
+    environment:
+      ROLE: gateway
+      STAGE: ${DEMO_STAGE:-0}
+    ports: ["127.0.0.1:${EC_PORT:-18080}:8080"]
+  legacy:
+    <<: *app
+    environment:
+      ROLE: legacy
+      STAGE: ${DEMO_STAGE:-0}
+  catalog:
+    <<: *app
+    environment:
+      ROLE: catalog
+  inventory:
+    <<: *app
+    environment:
+      ROLE: inventory
+      DEMO_FAULTS: ${DEMO_FAULTS:-0}
+  orders:
+    <<: *app
+    environment:
+      ROLE: orders
+      STAGE: "3"
+      DEMO_FAULTS: ${DEMO_FAULTS:-0}
+  saga:
+    image: ghcr.io/scalar-labs/scalardb-saga-server:3.20.1
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./saga/server.properties:/scalardb-saga/conf/server.properties:ro
+      - ./saga/definitions:/scalardb-saga/conf/definitions:ro
+      - ./saga/${SAGA_ROUTE:-legacy}-services:/scalardb-saga/conf/services:ro
+volumes:
+  pgdata:

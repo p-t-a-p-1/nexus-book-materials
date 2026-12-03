@@ -1,0 +1,64 @@
+{
+  "name": "place-order",
+  "mode": "SAGA",
+  "steps": [
+    {
+      "name": "open",
+      "service": "order",
+      "execution": {
+        "method": "POST",
+        "path": "/internal/open",
+        "jsonBody": {
+          "orderId": "${orderId}",
+          "sku": "${sku}",
+          "quantity": "${quantity}"
+        }
+      },
+      "compensation": {
+        "method": "POST",
+        "path": "/internal/cancel",
+        "jsonBody": {
+          "orderId": "${orderId}"
+        }
+      }
+    },
+    {
+      "name": "reserve",
+      "service": "inventory",
+      "execution": {
+        "method": "POST",
+        "path": "/internal/reserve",
+        "jsonBody": {
+          "orderId": "${orderId}",
+          "sku": "${sku}",
+          "quantity": "${quantity}"
+        }
+      },
+      "compensation": {
+        "method": "POST",
+        "path": "/internal/release",
+        "jsonBody": {
+          "orderId": "${orderId}"
+        }
+      }
+    },
+    {
+      "name": "confirm",
+      "service": "order",
+      "execution": {
+        "method": "POST",
+        "path": "/internal/confirm",
+        "jsonBody": {
+          "orderId": "${orderId}"
+        }
+      },
+      "compensation": {
+        "method": "POST",
+        "path": "/internal/unconfirm",
+        "jsonBody": {
+          "orderId": "${orderId}"
+        }
+      }
+    }
+  ]
+}

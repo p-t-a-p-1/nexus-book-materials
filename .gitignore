@@ -1,0 +1,11 @@
+.env
+scalardb/license.properties
+**/scalardb/license.properties
+license.properties
+target/
+__pycache__/
+*.pyc
+.stage
+.stage-lock
+.DS_Store
+node_modules/

@@ -1,0 +1,5 @@
+.env
+scalardb/license.properties
+scalardb/.node.generated.properties
+catalog/target/
+loan/target/

@@ -1,0 +1,24 @@
+{
+  "catalog.equipment": {
+    "transaction": true,
+    "partition-key": ["equipment_id"],
+    "columns": {
+      "equipment_id": "TEXT",
+      "name": "TEXT",
+      "category": "TEXT",
+      "status": "TEXT",
+      "current_loan_id": "TEXT"
+    }
+  },
+  "loan.loans": {
+    "transaction": true,
+    "partition-key": ["loan_id"],
+    "columns": {
+      "loan_id": "TEXT",
+      "equipment_id": "TEXT",
+      "borrower": "TEXT",
+      "status": "TEXT",
+      "created_at": "TEXT"
+    }
+  }
+}

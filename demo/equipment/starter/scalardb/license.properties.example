@@ -1,0 +1,6 @@
+# このファイルを scalardb/license.properties という名前でコピーし、下の2行を置き換えます。
+# 値は公式ページの「ScalarDB Enterprise Standard/Premium」のブロックからコピーします。
+# https://scalardb.scalar-labs.com/ja-jp/docs/latest/scalar-licensing/trial/
+# 公式のキーは再配布が禁止されています。コピーした license.properties は Git に入れないでください。
+scalar.db.cluster.node.licensing.license_key=<公式ページの license_key の値をここへ>
+scalar.db.cluster.node.licensing.license_check_cert_pem=<公式ページの license_check_cert_pem の値をここへ（\n入りの1行）>

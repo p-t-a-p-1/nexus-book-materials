@@ -1,0 +1,38 @@
+name: nexus-book-ec
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME:-nexus-book-ec}-app:local
+  build: .
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+    interval: 1s
+    timeout: 3s
+    retries: 20
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local-admin
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sh:/docker-entrypoint-initdb.d/01-databases.sh:ro
+  gateway:
+    <<: *app
+    environment:
+      ROLE: gateway
+      STAGE: ${DEMO_STAGE:-0}
+    ports: ["127.0.0.1:${EC_PORT:-18080}:8080"]
+  legacy:
+    <<: *app
+    environment:
+      ROLE: legacy
+      STAGE: ${DEMO_STAGE:-0}
+volumes:
+  pgdata:

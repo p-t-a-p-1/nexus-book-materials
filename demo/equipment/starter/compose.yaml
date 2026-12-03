@@ -1,0 +1,51 @@
+name: nexus-book-equipment
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local-admin
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  # ScalarDB Cluster のノード（スタンドアロンモード）。ライセンスは lab.sh start が設定ファイルへ結合する
+  scalardb:
+    image: ghcr.io/scalar-labs/scalardb-cluster-node-byol-standard:3.20.2
+    platform: linux/amd64  # 公式イメージは amd64 のみ。Apple Silicon ではエミュレーションで動く
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./scalardb/.node.generated.properties:/scalardb-cluster/node/scalardb-cluster-node.properties:ro
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:60053"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
+
+  # テーブルを作る一回きりのジョブ。終わると止まる
+  schema-loader:
+    image: ghcr.io/scalar-labs/scalardb-cluster-schema-loader:3.20.2
+    platform: linux/amd64
+    depends_on:
+      scalardb:
+        condition: service_healthy
+    restart: "no"
+    volumes:
+      - ./scalardb/client.properties:/config/client.properties:ro
+      - ./scalardb/schema.json:/config/schema.json:ro
+    command: ["--config", "/config/client.properties", "--schema-file", "/config/schema.json", "--coordinator"]
+
+
+
+
+
+
+
+volumes:
+  pgdata:

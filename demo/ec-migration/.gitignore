@@ -1,0 +1,5 @@
+.env
+.stage
+.stage.next
+.stage-lock/
+__pycache__/

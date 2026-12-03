@@ -1,0 +1,5 @@
+[
+  {"id": "eq-01", "name": "会議用マイク", "category": "音響", "status": "available"},
+  {"id": "eq-02", "name": "プロジェクター", "category": "映像", "status": "checked_out"},
+  {"id": "eq-03", "name": "HDMI変換アダプター", "category": "ケーブル", "status": "available"}
+]

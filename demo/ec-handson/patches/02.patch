@@ -1,0 +1,347 @@
+--- a/app.py
++++ b/app.py
+@@ -2,6 +2,8 @@ import json
+ import os
+ import re
+ import signal
++import socket
++import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.error import URLError
+ from urllib.parse import urlsplit
+@@ -13,6 +15,8 @@ from common import Problem, connect, http
+ 
+ ROLE = os.environ["ROLE"]
+ STAGE = int(os.getenv("STAGE", "0"))
++SAGA = "http://saga:12080"
++FAULTS = os.getenv("DEMO_FAULTS") == "1"
+ TOKEN = re.compile(r"[a-z0-9-]{1,48}")
+ 
+ def init():
+@@ -54,7 +58,7 @@ def api(method, path, data):
+         if path.startswith("/products/") and method == "GET":
+             target = "catalog" if STAGE >= 1 else "legacy"
+         elif path.startswith("/stock/") and method == "GET":
+-            target = "legacy"
++            target = "inventory" if STAGE >= 2 else "legacy"
+         elif (path == "/orders" and method == "POST") or (
+             path.startswith("/orders/") and method == "GET"
+         ):
+@@ -62,6 +66,8 @@ def api(method, path, data):
+         else:
+             raise Problem(404, "not found")
+         return http(f"http://{target}:8080", path, method, data)
++    if path.startswith("/internal/") and method == "POST":
++        return internal(path.removeprefix("/internal/"), data)
+     if path == "/orders" and method == "POST" and ROLE in {"legacy"}:
+         return place(data)
+     prefix, _, key = path[1:].partition("/")
+@@ -87,12 +93,48 @@ def place(data):
+         existing = orders.find(db, order_id)
+         if existing and (existing["sku"], existing["quantity"]) != (sku, quantity):
+             raise Problem(409, "order identifier already used with different input")
+-        order = orders.register(db, order_id, sku, quantity)
+-        if order["status"] == "PENDING":
+-            inventory.reserve(db, order_id, sku, quantity)
+-            orders.transition(db, order_id, "PENDING", "CONFIRMED")
+-        return 200, orders.find(db, order_id)
++        if STAGE < 2:
++            order = orders.register(db, "orders", order_id, sku, quantity)
++            if order["status"] == "PENDING":
++                inventory.reserve(db, order_id, sku, quantity)
++                orders.transition(db, order_id, "PENDING", "CONFIRMED")
++            return 200, orders.find(db, order_id)
++        if existing and existing["status"] in {"CONFIRMED", "CANCELLED"}:
++            return 200, existing
++        orders.register(db, "intents", order_id, sku, quantity)
++    saga_path = f"/sagas/{order_id}"
++    code, state = http(SAGA, saga_path + "?async=true", "PUT",
++                       {"sagaName": "place-order",
++                        "input": {"orderId": order_id, "sku": sku, "quantity": quantity}})
++    if code == 409:
++        code, state = http(SAGA, saga_path)
++    if code not in {200, 202}:
++        raise Problem(503, "saga unavailable; retry with the same order identifier")
++    return 202, {"order_id": order_id, "saga_status": state["status"]}
+ 
++def internal(action, data):
++    order_id = data.get("orderId", "")
++    if not isinstance(order_id, str) or not TOKEN.fullmatch(order_id):
++        raise Problem(400, "invalid orderId")
++    first_reserve = False
++    with connect(ROLE) as db:
++        if ROLE == "inventory" and action == "reserve":
++            first_reserve = inventory.reserve(db, *order_input(data))
++        elif ROLE == "inventory" and action == "release":
++            inventory.release(db, order_id)
++        elif ROLE in {"legacy"} and action == "open":
++            orders.register(db, "orders", *order_input(data))
++        elif ROLE in {"legacy"} and action == "confirm":
++            if FAULTS and order_id.startswith("fail-"):
++                raise Problem(422, "demo: order confirmation rejected")
++            orders.transition(db, order_id, "PENDING", "CONFIRMED")
++        elif ROLE in {"legacy"} and action == "unconfirm":
++            orders.transition(db, order_id, "CONFIRMED", "PENDING")
++        elif ROLE in {"legacy"} and action == "cancel":
++            orders.transition(db, order_id, "PENDING", "CANCELLED")
++        else:
++            raise Problem(404, "not found")
++    return 200, {"drop": FAULTS and first_reserve and order_id.startswith(("retry-", "recover-"))}
+ 
+ class Handler(BaseHTTPRequestHandler):
+     def do_GET(self):
+@@ -113,6 +155,12 @@ class Handler(BaseHTTPRequestHandler):
+                 if not isinstance(data, dict):
+                     raise Problem(400, "expected a JSON object")
+             status, result = api(self.command, path, data)
++            if path == "/internal/reserve" and result.pop("drop", False):
++                if data["orderId"].startswith("recover-"):
++                    time.sleep(12)
++                self.close_connection = True
++                self.connection.shutdown(socket.SHUT_RDWR)
++                return
+         except Problem as error:
+             status, result = error.status, {"error": str(error)}
+         except (URLError, TimeoutError, ConnectionError, OSError):
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -38,5 +38,19 @@ services:
+     <<: *app
+     environment:
+       ROLE: catalog
++  inventory:
++    <<: *app
++    environment:
++      ROLE: inventory
++      DEMO_FAULTS: ${DEMO_FAULTS:-0}
++  saga:
++    image: ghcr.io/scalar-labs/scalardb-saga-server:3.20.1
++    depends_on:
++      db:
++        condition: service_healthy
++    volumes:
++      - ./saga/server.properties:/scalardb-saga/conf/server.properties:ro
++      - ./saga/definitions:/scalardb-saga/conf/definitions:ro
++      - ./saga/${SAGA_ROUTE:-legacy}-services:/scalardb-saga/conf/services:ro
+ volumes:
+   pgdata:
+--- a/inventory.py
++++ b/inventory.py
+@@ -31,3 +31,17 @@ def reserve(db, order_id, sku, quantity):
+         raise Problem(422, "insufficient stock")
+     db.execute("INSERT INTO reservations VALUES (%s, %s, %s, false, 1)", (order_id, sku, quantity))
+     return True
++
++def release(db, order_id):
++    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (order_id,))
++    reservation = db.execute(
++        "SELECT * FROM reservations WHERE order_id = %s", (order_id,)
++    ).fetchone()
++    if not reservation:
++        db.execute("INSERT INTO reservations (order_id, released) VALUES (%s, true)", (order_id,))
++    elif not reservation["released"]:
++        db.execute(
++            "UPDATE stock SET available = available + %s WHERE sku = %s",
++            (reservation["quantity"], reservation["sku"]),
++        )
++        db.execute("UPDATE reservations SET released = true WHERE order_id = %s", (order_id,))
+--- a/migrate.py
++++ b/migrate.py
+@@ -6,6 +6,7 @@ from common import connect
+ 
+ TABLES = {
+     1: ("catalog", ["products"]),
++    2: ("inventory", ["stock", "reservations"]),
+ }
+ 
+ def records(db, table):
+@@ -14,6 +15,10 @@ def records(db, table):
+ def copy_stage(stage):
+     destination, tables = TABLES[stage]
+     with connect("legacy") as source, connect(destination) as target:
++        if stage == 3 and source.execute(
++            "SELECT 1 FROM orders WHERE status = 'PENDING' LIMIT 1"
++        ).fetchone():
++            raise RuntimeError("Wait for all orders to finish before moving the orders database")
+         for name in tables:
+             table = sql.Identifier(name)
+             before = records(source, table)
+--- a/orders.py
++++ b/orders.py
+@@ -5,15 +5,23 @@ CREATE TABLE IF NOT EXISTS orders (
+     order_id text PRIMARY KEY, sku text NOT NULL, quantity integer NOT NULL CHECK (quantity > 0),
+     status text NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'CANCELLED'))
+ );
++CREATE TABLE IF NOT EXISTS intents (
++    order_id text PRIMARY KEY, sku text NOT NULL, quantity integer NOT NULL CHECK (quantity > 0)
++);
+ """
+ 
+ def find(db, order_id):
+     return db.execute("SELECT * FROM orders WHERE order_id = %s", (order_id,)).fetchone()
+ 
+-def register(db, order_id, sku, quantity):
+-    db.execute("INSERT INTO orders VALUES (%s, %s, %s, 'PENDING') ON CONFLICT DO NOTHING",
+-               (order_id, sku, quantity))
+-    row = find(db, order_id)
++def register(db, table, order_id, sku, quantity):
++    if table == "intents":
++        db.execute("INSERT INTO intents VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
++                   (order_id, sku, quantity))
++        row = db.execute("SELECT * FROM intents WHERE order_id = %s", (order_id,)).fetchone()
++    else:
++        db.execute("INSERT INTO orders VALUES (%s, %s, %s, 'PENDING') ON CONFLICT DO NOTHING",
++                   (order_id, sku, quantity))
++        row = find(db, order_id)
+     if (row["sku"], row["quantity"]) != (sku, quantity):
+         raise Problem(409, "order identifier already used with different input")
+     return row
+--- /dev/null
++++ b/saga/definitions/place-order.json
+@@ -0,0 +1,64 @@
++{
++  "name": "place-order",
++  "mode": "SAGA",
++  "steps": [
++    {
++      "name": "open",
++      "service": "order",
++      "execution": {
++        "method": "POST",
++        "path": "/internal/open",
++        "jsonBody": {
++          "orderId": "${orderId}",
++          "sku": "${sku}",
++          "quantity": "${quantity}"
++        }
++      },
++      "compensation": {
++        "method": "POST",
++        "path": "/internal/cancel",
++        "jsonBody": {
++          "orderId": "${orderId}"
++        }
++      }
++    },
++    {
++      "name": "reserve",
++      "service": "inventory",
++      "execution": {
++        "method": "POST",
++        "path": "/internal/reserve",
++        "jsonBody": {
++          "orderId": "${orderId}",
++          "sku": "${sku}",
++          "quantity": "${quantity}"
++        }
++      },
++      "compensation": {
++        "method": "POST",
++        "path": "/internal/release",
++        "jsonBody": {
++          "orderId": "${orderId}"
++        }
++      }
++    },
++    {
++      "name": "confirm",
++      "service": "order",
++      "execution": {
++        "method": "POST",
++        "path": "/internal/confirm",
++        "jsonBody": {
++          "orderId": "${orderId}"
++        }
++      },
++      "compensation": {
++        "method": "POST",
++        "path": "/internal/unconfirm",
++        "jsonBody": {
++          "orderId": "${orderId}"
++        }
++      }
++    }
++  ]
++}
+--- /dev/null
++++ b/saga/legacy-services/inventory.properties
+@@ -0,0 +1 @@
++base_url=http://inventory:8080
+--- /dev/null
++++ b/saga/legacy-services/order.properties
+@@ -0,0 +1 @@
++base_url=http://legacy:8080
+--- /dev/null
++++ b/saga/server.properties
+@@ -0,0 +1,9 @@
++scalar.db.storage=jdbc
++scalar.db.contact_points=jdbc:postgresql://db:5432/saga
++scalar.db.username=saga
++scalar.db.password=saga
++scalar.db.consensus_commit.one_phase_commit.enabled=true
++scalar.db.saga.server.recovery.staleness_threshold_millis=20000
++scalar.db.saga.server.recovery.interval_seconds=5
++# This network is local to the Compose project. The Saga server has no host port.
++scalar.db.saga.server.security.insecure_mode.enabled=true
+--- a/stage.sh
++++ b/stage.sh
+@@ -12,8 +12,8 @@ if [ -f .env ]; then
+ fi
+ stage=${1:-}
+ case "$stage" in
+-  0|1) ;;
+-  *) echo "Usage: ./stage.sh 0|1" >&2; exit 2 ;;
++  0|1|2) ;;
++  *) echo "Usage: ./stage.sh 0|1|2" >&2; exit 2 ;;
+ esac
+ if ! mkdir .stage-lock 2>/dev/null; then
+   echo "Another transition is in progress, or a previous run was interrupted." >&2
+@@ -32,13 +32,32 @@ dc() {
+   SAGA_ROUTE=$route docker compose "$@"
+ }
+ export DEMO_STAGE=$stage
++wait_saga() {
++  dc exec -T "$1" python -c "$(cat <<'PY'
++import time
++from urllib.request import urlopen
++for _ in range(45):
++    try:
++        urlopen("http://saga:12080/health", timeout=1).close()
++        break
++    except OSError:
++        time.sleep(1)
++else:
++    raise SystemExit("Saga server did not become ready")
++PY
++)"
++}
+ restore=0
+ rollback() {
+   code=$?
+   if [ "$restore" -eq 1 ]; then
+     echo "Cutover interrupted. Restoring stage $current before accepting traffic." >&2
+     DEMO_STAGE=$current
++    if [ "$current" -lt 2 ]; then dc stop saga || true; fi
+     dc up -d --wait legacy || true
++    if [ "$current" -eq 2 ]; then
++      dc up -d saga && wait_saga legacy || exit "$code"
++    fi
+     dc up -d --wait gateway || true
+     rm -f .stage.next
+   fi
+@@ -51,6 +70,7 @@ if [ "$stage" -gt "$current" ] && [ "$stage" -gt 0 ]; then
+   restore=1
+   case "$stage" in
+     1) target=catalog ;;
++    2) target=inventory ;;
+   esac
+   dc stop legacy
+   dc up -d --wait "$target"
+@@ -59,6 +79,7 @@ fi
+ case "$stage" in
+   0) dc up -d --wait --build legacy ;;
+   1) dc up -d --wait legacy catalog ;;
++  2) dc up -d --wait legacy catalog inventory; dc up -d saga; wait_saga legacy ;;
+ esac
+ # Record the checkpoint before restoring public writes. If gateway startup is interrupted,
+ # rerun the same stage to resume without copying or overwriting already migrated data.
